@@ -1,0 +1,9 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(./venv/Scripts/python.exe -c \"import dns.resolver; print\\('dnspython OK'\\)\")",
+      "Bash(../venv/Scripts/python.exe -m py_compile config.py crawler/crawler.py engine/fallback.py)",
+      "Bash(../venv/Scripts/python.exe -c \"import sys,os; sys.path.insert\\(0,os.getcwd\\(\\)\\); from engine.worker import Worker; from engine.fallback import apply_fallbacks; print\\('engine imports OK'\\)\")"
+    ]
+  }
+}

@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# Virtual environment
+venv/
+.venv/
+
+# Generated pipeline output (old layout + current default lives in C:\VerificationOutput)
+output_files/
+campaigns/
+*_clean_input.csv
+
+# Scraped / working data — real contact info, keep it OUT of the (public) repo
+*.csv
+*.xlsx
+*.xls
+email-extractor-final-main/input/
+email-extractor-final-main/output/
+.extractor_jobs.json
+
+# Verified-domain cache (rebuildable local data, can get large)
+domain_status_cache.sqlite3
+domain_status_cache.sqlite3-*
+
+# Secrets — never commit real keys/credentials
+.env
+creds.json
+*service-account*.json
+
+# Editor / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store
+
+# Runtime state of the unattended runner — machine-specific, never shared.
+# The lock names a live pid; the registries hold local folder paths.
+.auto_pipeline.lock
+.auto_runs.json
+.extractor_jobs.json
+*.bak_*
+logs/

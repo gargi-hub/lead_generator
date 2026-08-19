@@ -1,0 +1,14 @@
+# AI enrichment (Phase 2) dependencies.
+#   pip install -r requirements.txt
+
+# Core — CSV enrichment (ai_enrich_csv.py) and the engine
+openai>=1.0.0
+python-dotenv>=1.0.0
+
+# Live website research (ai_enrich_research.py) — visits each site before the
+# LLM call so personalization is grounded in the real page, not just the CSV row.
+requests>=2.28.0
+beautifulsoup4>=4.11.0
+
+# Only needed for the Google Sheets adapter (ai_enrich_sheet.py)
+gspread>=6.0.0
