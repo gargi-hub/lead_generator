@@ -217,14 +217,19 @@ def main() -> int:
             return 1
         if args.popup:
             state = summary.get("state")
-            head = "stopped" if state == "stopped" else "done"
+            limited = summary.get("files_rate_limited", 0)
+            head = {"stopped": "stopped",
+                    "rate_limited": "rate-limited"}.get(state, "done")
             notify_done(f"Email Extractor — batch {head}",
                         f"Folder: {os.path.basename(args.folder.rstrip('/\\'))}\n\n"
                         f"Files total   : {summary.get('files_total', 0)}\n"
                         f"Extracted     : {summary.get('files_done', 0)}\n"
                         f"Already done  : {summary.get('files_skipped', 0)}\n"
-                        f"Errors        : {summary.get('files_errored', 0)}\n\n"
-                        f"Output: {summary.get('output_dir', out_dir)}")
+                        f"Errors        : {summary.get('files_errored', 0)}\n"
+                        + (f"Rate-limited  : {limited} file(s) — run the folder "
+                           f"again later and\n                only the blocked "
+                           f"sites are crawled.\n" if limited else "")
+                        + f"\nOutput: {summary.get('output_dir', out_dir)}")
         return 0
 
     # ---- Single-file mode ---------------------------------------------- #

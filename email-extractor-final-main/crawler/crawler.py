@@ -49,10 +49,27 @@ class Crawler:
         
         page = self.downloader.download(homepage_url, allow_alternates=True,
                                         use_cf_bypass=True)
+        task.homepage_status_code = page.status_code
+        task.homepage_rate_limited = getattr(page, "rate_limited", False)
         if not page.success:
+            # "Too many requests" is not a dead site. Saying so would write the
+            # store off as having no email and checkpoint it as done, when all
+            # that happened is we knocked too often. It comes back in a retry
+            # round instead - see email_extract_core.run_extraction.
+            if task.homepage_rate_limited:
+                task.finish("RATE_LIMITED")
+                return task
             print(f"[CRAWLER] Homepage failed for {homepage_url}. Ending crawl.")
             task.page_failed()
             task.finish("DEAD_SITE")
+            return task
+
+        # A 429/503 body is a rate-limit notice, not a website: there is no
+        # point extracting from it, and every page after it would be one too.
+        if task.homepage_rate_limited:
+            task.final_url = page.final_url
+            task.homepage_blocked = page.blocked
+            task.finish("RATE_LIMITED")
             return task
 
         task.page_success()
@@ -62,7 +79,6 @@ class Crawler:
         # Save response time of homepage for status report
         task.response_time = page.response_time
         task.final_url = page.final_url
-        task.homepage_status_code = page.status_code
         task.homepage_blocked = page.blocked
 
         # Extract homepage data

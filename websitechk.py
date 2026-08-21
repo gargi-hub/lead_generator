@@ -275,7 +275,21 @@ def keep_fields(fieldnames, extra=(), keep=None):
     lookup = _lookup([c for c in fieldnames if c not in extra])
 
     out = []
-    for name in [URL_COLUMN, EMAIL_COLUMN] + list(keep):
+    # The website and email columns are matched by ALIAS, not just by their
+    # canonical name. A Storeleads export calls the email column "emails", and
+    # nothing renames it — so an exact-name-only match dropped it here, and the
+    # derived file (a ready-for-Reoon file!) came out with no addresses in it.
+    for name, aliases in ((URL_COLUMN, URL_COL_ALIASES),
+                          (EMAIL_COLUMN, EMAIL_COL_ALIASES)):
+        actual = lookup.get(_norm_col(name))
+        if actual is None:
+            for alias in aliases:
+                actual = lookup.get(_norm_col(alias))
+                if actual is not None:
+                    break
+        if actual is not None and actual not in out:
+            out.append(actual)
+    for name in list(keep):
         actual = lookup.get(_norm_col(name))
         if actual is not None and actual not in out:
             out.append(actual)

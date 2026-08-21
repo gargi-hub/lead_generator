@@ -31,6 +31,13 @@ class Page:
         self.success = success
         self.error = error
 
+        # A 429/503/509 is not "broken" and not "go away" - it is "too fast".
+        # The crawler treats it as a site to come back to, never as a site with
+        # no email (see crawler/throttle.py). `deferred` means the request was
+        # never sent at all because a cooldown was already in force.
+        self.rate_limited = status_code in (429, 503, 509)
+        self.deferred = False
+
         # Attributes initialized during parse()
         self.soup = None
         self.title = ""

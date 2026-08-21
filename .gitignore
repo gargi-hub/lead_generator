@@ -40,5 +40,11 @@ Thumbs.db
 .auto_pipeline.lock
 .auto_runs.json
 .extractor_jobs.json
+# ...and of the extraction queue, which is the same kind of thing: local paths,
+# a live pid, and how far through a crawl this machine happens to be.
+.extract_queue.json
+.extract_queue.lock
+.extract_queue_status.json
+.extract_queue.STOP
 *.bak_*
 logs/

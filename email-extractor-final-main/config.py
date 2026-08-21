@@ -74,6 +74,38 @@ EXTRACT_TIMEOUT = 20
 CRAWLER_PAGE_WORKERS = 2  # concurrent downloads within one site
 
 # ==========================================================
+# THROTTLE / RATE LIMITING  (see crawler/throttle.py)
+# ==========================================================
+
+# What got us "Too Many Requests": 20 workers, no pause, and a list where
+# thousands of rows sit on ONE platform (Wix, Square Online, Squarespace).
+# Per-host limits do nothing there - every store is a different hostname in
+# front of the same edge - so the throttle also groups sites by the platform
+# it recognises in the response headers and pauses the whole platform at once.
+#
+# Every value below can be overridden by an environment variable of the same
+# name, so a run can be made gentler without editing this file:
+#     set THROTTLE_MAX_RPS=4
+
+THROTTLE_ENABLED = 1
+
+THROTTLE_HOST_MIN_INTERVAL = 1.0    # seconds between requests to one host
+THROTTLE_MAX_RPS = 8.0              # ceiling across ALL hosts together
+THROTTLE_MAX_WAIT = 300.0           # longer cooldown than this -> defer the site
+
+THROTTLE_HOST_COOLDOWN = 60.0       # first pause for a host that answers 429
+THROTTLE_HOST_COOLDOWN_MAX = 900.0  # ...doubling up to this
+
+THROTTLE_PLATFORM_STRIKES = 5       # 429s from one platform before it pauses
+THROTTLE_PLATFORM_WINDOW = 120.0    # ...counted over this many seconds
+THROTTLE_PLATFORM_COOLDOWN = 300.0  # first pause for that platform
+THROTTLE_PLATFORM_COOLDOWN_MAX = 3600.0
+
+THROTTLE_GLOBAL_STRIKES = 25        # 429s from everywhere = the IP is throttled
+THROTTLE_GLOBAL_WINDOW = 60.0
+THROTTLE_GLOBAL_COOLDOWN = 180.0
+
+# ==========================================================
 # USER AGENT
 # ==========================================================
 

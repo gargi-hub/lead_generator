@@ -59,6 +59,19 @@ READY_EXTRA_COLUMNS = ("Status", "Status Code",
 # final file — every row in it has an email, so there is nothing to report.
 WORKING_COLUMNS = ("scrape_status",)
 
+# Crawling is not the website check. The check asks one cheap question per
+# domain and is answered from the cache most of the time; a crawl downloads
+# real pages from real sites, and doing twenty of those at once from one IP is
+# what produced "Too Many Requests". Extraction therefore runs with its own,
+# much smaller, worker count — never the pipeline's.
+DEFAULT_WORKERS = 6
+
+# Sites that came back rate-limited are crawled again this many times, waiting
+# out the cooldown in between. Whatever is still rate-limited after that stays
+# unfinished and is picked up by the next run.
+DEFAULT_RETRY_ROUNDS = 3
+DEFAULT_RETRY_COOLDOWN = 300.0        # seconds, when the throttle has no better idea
+
 
 def ready_fieldnames(fieldnames):
     """The columns of a finished ready-for-Reoon file, in the verifier's order.
@@ -416,6 +429,31 @@ def unfinished_jobs() -> list:
     return out
 
 
+def _cooldown_hint(fallback, round_no) -> float:
+    """How long to wait before the next retry round.
+
+    The throttle already knows: if it has paused a platform, the longest pause
+    still in force IS the right wait. Only when it has nothing to say do we fall
+    back to a fixed, lengthening delay.
+    """
+    try:
+        paused = email_scraper.throttle_snapshot().get("paused_platforms") or {}
+        longest = max(paused.values()) if paused else 0
+    except Exception:
+        longest = 0
+    return float(max(longest, fallback * round_no)) + 5.0
+
+
+def _wait_out(seconds, stopping) -> bool:
+    """Sleep in slices. False if a stop was asked for while we waited."""
+    end = time.time() + seconds
+    while time.time() < end:
+        if stopping():
+            return False
+        time.sleep(min(2.0, max(0.1, end - time.time())))
+    return True
+
+
 def _load_checkpoint(output_path: str) -> set:
     p = checkpoint_path(output_path)
     if not os.path.exists(p):
@@ -432,10 +470,13 @@ def _load_checkpoint(output_path: str) -> set:
 # --------------------------------------------------------------------------- #
 
 def run_extraction(input_path, output_path, *, url_col="website",
-                   email_col="emails", workers=20, pages=3, only_missing=True,
-                   resume=True, progress_cb=None, should_stop=None,
-                   prefilter=False, reject_roles=None, dedupe=True,
-                   google_fallback=False, single_file=True):
+                   email_col="emails", workers=DEFAULT_WORKERS, pages=3,
+                   only_missing=True, resume=True, progress_cb=None,
+                   should_stop=None, prefilter=False, reject_roles=None,
+                   dedupe=True, google_fallback=False, single_file=True,
+                   retry_rounds=DEFAULT_RETRY_ROUNDS,
+                   retry_cooldown=DEFAULT_RETRY_COOLDOWN,
+                   host_interval=None, max_rps=None, log=None):
     """Crawl + fill emails. Returns a summary dict.
 
     progress_cb(status_dict) — optional, called periodically (for the GUI).
@@ -443,16 +484,45 @@ def run_extraction(input_path, output_path, *, url_col="website",
     prefilter                — if True, after a full crawl the found emails are
                                re-checked and the good ones written to a separate
                                <name>_ready_for_reoon.csv beside the output.
+
+    RATE LIMITING
+    -------------
+    A site that answers "429 Too Many Requests" was never read, so it is NOT
+    written as a store without an email and NOT checkpointed — it is put aside
+    and crawled again in a retry round, after the cooldown the throttle is
+    holding (crawler/throttle.py). Anything still rate-limited when the rounds
+    run out leaves the run in state "rate_limited": the checkpoint and partial
+    output stay on disk, so the next run picks up exactly those sites and
+    nothing else. That is the difference between "no email on this site" and
+    "we were knocking too fast" — which used to be recorded as the same thing.
     """
     started = time.time()
+    log = log or (lambda _msg: None)
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
 
     # Google search is the only recovery fallback, and it is opt-in. Sites the
     # crawl leaves empty stay empty — no invented role addresses.
     try:
-        email_scraper.set_options(google_fallback=google_fallback)
+        email_scraper.set_options(google_fallback=google_fallback,
+                                  host_interval=host_interval, max_rps=max_rps)
     except Exception:
         pass
+
+    def _stopping():
+        return bool(should_stop and should_stop()) or             os.path.exists(stop_path(output_path))
+
+    # So a platform-wide pause ends the moment you press Stop, and so the
+    # "pausing every wix site for 5 min" notices reach the run's log instead of
+    # vanishing into a silent slowdown.
+    try:
+        email_scraper.set_throttle_hooks(stop_check=_stopping,
+                                         logger=lambda m: log(f"   throttle: {m}"))
+    except Exception:
+        pass
+
+    # Filled in as the run goes; every emit carries them so a watcher can see
+    # "waiting out a rate limit" instead of an unexplained stall.
+    extra = {"rate_limited": 0, "retry_round": 0, "resume_at": 0}
 
     def emit(state, done, total, found, added, empty):
         data = {
@@ -460,6 +530,7 @@ def run_extraction(input_path, output_path, *, url_col="website",
             "total": total, "done": done, "found": found,
             "emails_added": added, "still_empty": empty,
             "pid": os.getpid(), "started_at": started, "updated_at": time.time(),
+            **extra,
         }
         _write_json_atomic(status_path(output_path), data)
         if progress_cb:
@@ -537,23 +608,33 @@ def run_extraction(input_path, output_path, *, url_col="website",
 
         emit("running", done, total, found, added, empty)
 
-        if remaining:
+        def crawl_round(keys):
+            """Crawl these sites. Returns the ones that came back rate-limited.
+
+            A rate-limited site is written NOWHERE and checkpointed NOT AT ALL:
+            as far as the output is concerned it has not been crawled yet, which
+            is the truth. Everything else is written and checkpointed as it
+            completes, exactly as before."""
+            nonlocal found, added, empty, done, stopped
+            deferred = []
+            if not keys:
+                return deferred
             with ThreadPoolExecutor(max_workers=max(1, workers)) as ex:
                 futs = {ex.submit(email_scraper.scrape_one, key_to_url[k], pages): k
-                        for k in remaining}
+                        for k in keys}
                 try:
                     for fut in as_completed(futs):
-                        if should_stop and should_stop():
-                            stopped = True
-                            break
-                        if os.path.exists(stop_path(output_path)):
+                        if _stopping():
                             stopped = True
                             break
                         k = futs[fut]
                         try:
-                            _status, emails = fut.result()
+                            status_text, emails = fut.result()
                         except Exception:
-                            emails = []
+                            status_text, emails = "ERROR", []
+                        if not emails and email_scraper.is_rate_limited(status_text):
+                            deferred.append(k)
+                            continue
                         for r in key_to_rows[k]:
                             if emails:
                                 # keep only the best N emails for this domain
@@ -580,11 +661,49 @@ def run_extraction(input_path, output_path, *, url_col="website",
                     # cancel any not-yet-started crawls on stop
                     for fut in futs:
                         fut.cancel()
+            return deferred
+
+        deferred = crawl_round(remaining)
+
+        # ---- retry rounds for the sites that told us to slow down -------- #
+        # Waiting is the whole point here: the cooldown the throttle is holding
+        # for that platform is exactly how long those sites need. Racing back in
+        # after ten seconds would just earn another 429 and a longer ban.
+        round_no = 0
+        while deferred and not stopped and round_no < max(0, int(retry_rounds)):
+            round_no += 1
+            extra["retry_round"] = round_no
+            extra["rate_limited"] = len(deferred)
+            pause = _cooldown_hint(retry_cooldown, round_no)
+            extra["resume_at"] = time.time() + pause
+            log(f"   {len(deferred)} site(s) rate-limited - waiting "
+                f"{pause / 60:.1f} min, then retry {round_no}/{int(retry_rounds)}")
+            emit("cooling_down", done, total, found, added, empty)
+            if not _wait_out(pause, _stopping):
+                stopped = True
+                break
+            extra["resume_at"] = 0
+            emit("running", done, total, found, added, empty)
+            deferred = crawl_round(deferred)
+
+        extra["rate_limited"] = len(deferred)
+        extra["resume_at"] = 0
 
     ckpt.close()
 
-    state = "stopped" if stopped else "done"
+    if stopped:
+        state = "stopped"
+    elif deferred:
+        # Not done, and not broken: some sites are still behind a rate limit.
+        # The checkpoint and the partial output are deliberately LEFT on disk,
+        # so the next run crawls these and only these.
+        state = "rate_limited"
+        log(f"   {len(deferred)} site(s) still rate-limited - left for the next "
+            f"run (nothing is lost; they are NOT in the output as 'no email')")
+    else:
+        state = "done"
     summary = emit(state, done, total, found, added, empty)
+    summary["rate_limited"] = len(deferred)
 
     # After a COMPLETE crawl, re-check found emails into the final ready file.
     pf = None
@@ -735,16 +854,29 @@ def _final_for(input_file: str, output_dir: str, prefilter: bool) -> tuple:
 
 
 def run_extraction_files(files, output_dir, *, url_col="website",
-                         email_col="emails", workers=20, pages=3,
+                         email_col="emails", workers=DEFAULT_WORKERS, pages=3,
                          only_missing=True, prefilter=True, reject_roles=None,
                          dedupe=True, google_fallback=False,
+                         retry_rounds=DEFAULT_RETRY_ROUNDS,
+                         retry_cooldown=DEFAULT_RETRY_COOLDOWN,
+                         host_interval=None, max_rps=None, redo=False,
                          progress_cb=None, should_stop=None, log=print) -> dict:
     """Extract emails for each CSV in `files`, ONE AT A TIME, into output_dir.
 
-    Resumable: a file whose final output already exists is skipped, so re-running
-    after a crash/stop continues where it left off. A part-finished file resumes
-    from its own checkpoint. Stop cleanly by creating `_batch.STOP` in output_dir
-    (or via should_stop) — it finishes the row in flight, between/within files.
+    Resumable: a file that FINISHED is skipped, so re-running after a crash or a
+    stop continues where it left off. "Finished" means its output exists and its
+    checkpoint is gone — a file left half-crawled, or one holding sites that are
+    still rate-limited, keeps its checkpoint and is therefore picked up again
+    and continued, crawling only the sites it never got an answer for.
+
+    `redo` crawls every file again from scratch, ignoring what is already
+    there. It exists for one situation: a campaign extracted while the IP was
+    being rate-limited. Those runs recorded a blocked site as a site with no
+    address and checkpointed it, so the output LOOKS finished and the sites are
+    lost inside it. Re-running with redo=True is the only way to get them back.
+
+    Stop cleanly by creating `_batch.STOP` in output_dir (or via should_stop) —
+    it finishes the row in flight, between/within files.
     """
     output_dir = os.path.abspath(output_dir)
     os.makedirs(output_dir, exist_ok=True)
@@ -754,10 +886,13 @@ def run_extraction_files(files, output_dir, *, url_col="website",
         return bool(should_stop and should_stop()) or \
             os.path.exists(batch_stop_path(output_dir))
 
+    limited = []                      # files with sites still rate-limited
+
     def emit(state, idx, current, done, skipped, errors):
         data = {"state": state, "output_dir": output_dir, "files_total": total,
                 "files_index": idx, "current_file": current, "files_done": done,
                 "files_skipped": skipped, "files_errored": errors,
+                "files_rate_limited": len(limited),
                 "pid": os.getpid(), "updated_at": time.time()}
         _write_json_atomic(batch_status_path(output_dir), data)
         if progress_cb:
@@ -782,21 +917,34 @@ def run_extraction_files(files, output_dir, *, url_col="website",
 
         name = os.path.basename(f)
         out_path, final = _final_for(f, output_dir, prefilter)
-        if os.path.exists(final):
+        # A leftover checkpoint means the file is NOT finished — it was cut
+        # short, or it is holding sites that were rate-limited. Skipping it on
+        # the strength of the output file alone is how those sites used to be
+        # lost for good.
+        unfinished = os.path.exists(checkpoint_path(out_path))
+        if os.path.exists(final) and not unfinished and not redo:
             skipped += 1
             log(f"[{idx}/{total}] skip (already done): {name}")
             emit("running", idx, name, done, skipped, errors)
             continue
 
-        log(f"[{idx}/{total}] extracting: {name}")
+        log(f"[{idx}/{total}] "
+            f"{'re-crawling' if redo else 'continuing' if unfinished else 'extracting'}"
+            f": {name}")
         emit("running", idx, name, done, skipped, errors)
         try:
             summary = run_extraction(
                 f, out_path, url_col=url_col, email_col=email_col,
                 workers=workers, pages=pages, only_missing=only_missing,
-                resume=True, prefilter=prefilter, reject_roles=reject_roles,
+                resume=not redo, prefilter=prefilter, reject_roles=reject_roles,
                 dedupe=dedupe, google_fallback=google_fallback,
-                single_file=True, should_stop=batch_stopped)
+                retry_rounds=retry_rounds, retry_cooldown=retry_cooldown,
+                host_interval=host_interval, max_rps=max_rps,
+                single_file=True, should_stop=batch_stopped, log=log,
+                # Forward the per-file status too, so a watcher sees "waiting
+                # out a rate limit" rather than an unexplained stall. The two
+                # shapes are told apart by the "files_total" key.
+                progress_cb=progress_cb)
         except Exception as e:
             errors += 1
             log(f"[{idx}/{total}] ERROR {name}: {type(e).__name__}: {e}")
@@ -809,7 +957,22 @@ def run_extraction_files(files, output_dir, *, url_col="website",
             emit("stopped", idx, name, done, skipped, errors)
             return {"state": "stopped", "files_total": total, "files_done": done,
                     "files_skipped": skipped, "files_errored": errors,
+                    "files_rate_limited": len(limited),
                     "output_dir": output_dir, "per_file": per_file}
+
+        if summary.get("state") == "rate_limited":
+            # Carry on with the next file rather than sitting here: the other
+            # files are full of domains on OTHER platforms, which are not
+            # rate-limiting us at all. This one keeps its checkpoint and is
+            # continued on the next pass.
+            limited.append(f)
+            per_file.append({"file": f, "final": summary.get("final_file"),
+                             "emails": summary.get("emails_added", 0),
+                             "rate_limited": summary.get("rate_limited", 0)})
+            log(f"[{idx}/{total}] {summary.get('rate_limited', 0)} site(s) still "
+                f"rate-limited in {name} - moving on, it will be continued")
+            emit("running", idx, name, done, skipped, errors)
+            continue
 
         done += 1
         per_file.append({"file": f, "final": summary.get("final_file"),
@@ -824,18 +987,26 @@ def run_extraction_files(files, output_dir, *, url_col="website",
         os.remove(batch_stop_path(output_dir))
     except OSError:
         pass
+    state = "rate_limited" if limited else "done"
     log(f"\nBatch complete. Extracted {done}, skipped {skipped} already-done, "
         f"{errors} error(s), {total} total.")
-    summary = emit("done", total, "", done, skipped, errors) | {
-        "state": "done", "per_file": per_file}
-    # Stamp the outcome, then clear the bookkeeping files: the output folder is
-    # a deliverable folder, and a finished batch should leave only its results.
-    mark_job_finished(output_dir, "done")
-    for p in (batch_status_path(output_dir), batch_stop_path(output_dir)):
-        try:
-            os.remove(p)
-        except OSError:
-            pass
+    if limited:
+        log(f"{len(limited)} file(s) still hold rate-limited sites. Run this "
+            f"folder again later and only those sites are crawled.")
+    summary = emit(state, total, "", done, skipped, errors) | {
+        "state": state, "per_file": per_file,
+        "files_rate_limited": len(limited),
+        "rate_limited_files": list(limited)}
+    mark_job_finished(output_dir, state)
+    if state == "done":
+        # Clear the bookkeeping files: the output folder is a deliverable
+        # folder, and a finished batch should leave only its results. A batch
+        # with rate-limited leftovers is NOT finished, so its status file stays.
+        for p in (batch_status_path(output_dir), batch_stop_path(output_dir)):
+            try:
+                os.remove(p)
+            except OSError:
+                pass
     return summary
 
 

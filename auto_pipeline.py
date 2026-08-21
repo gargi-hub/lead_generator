@@ -10,11 +10,30 @@ the WHOLE pipeline with no buttons to press:
     2. check      is the website alive? (one network call per unique domain,
                   answered from the shared cache when it was seen before)
     3. sort       offline email pre-filter -> 02 / 03 / 04
-    4. extract    crawl the Active stores that had NO email and rescue one
-                  -> 02_Active_Ready_For_Reoon/Extracted_Emails_Ready_For_Reoon.csv
+    4. queue      hand the Active stores that had NO email to the extraction
+                  queue — and move straight on to the next file
 
 Each input file gets its own campaign folder under the output root, so the
 layout is exactly what the wizard produces — just made for you, file by file.
+
+EXTRACTION IS NOT PART OF THIS RUN ANY MORE
+  It used to be: step 4 crawled every no-email store before the next file was
+  touched. Steps 1-3 are cheap — mostly cached lookups — but crawling downloads
+  real pages from tens of thousands of real sites, so bolting them together
+  turned a one-hour folder into a two- or three-DAY one, with the Reoon-ready
+  files finished on day one and unusable behind the crawl. Worse, a crawl being
+  told "429 Too Many Requests" needs to back off for a while, and inside the
+  pipeline backing off meant stopping everything.
+
+  So step 4 now takes milliseconds: it writes the campaign onto the extraction
+  queue and moves on. `extract_queue.py` drains that queue in its own process,
+  at its own pace, and its results still land in the campaign's
+  02_Active_Ready_For_Reoon — the layout is unchanged, only the timing is.
+
+      python extract_queue.py list            what is waiting
+      python extract_queue.py run --detach    start crawling, in the background
+
+  `--extract` puts the old inline crawl back for one run, if you ever want it.
 
 BUILT TO BE LEFT ALONE
   * Resumable. Progress is written to `_auto_state.json` after every file. If
@@ -51,6 +70,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import autostart
 import email_extract_core as extract_core
 import email_verifier
+import extract_queue
 import pipeline_layout as layout
 import pipeline_steps as steps
 import websitechk
@@ -393,18 +413,50 @@ def process_file(input_path, run_dir, opts, cache, seen_emails, log=print,
     stats["active"] = len(active)
     stats["inactive"] = len(inactive)
 
-    # ---- step 4: rescue the Active stores that had no email -------------- #
-    if opts.get("extract_emails", True) and stats["no_email_kept"]:
-        beat(f"crawling {stats['no_email_kept']} sites for emails")
-        log(f"{_now()}  [4/4] crawling {stats['no_email_kept']} sites with no email")
-        stats["extracted"] = _extract_missing(run_dir, noemail_dir, opts, log,
-                                              should_stop, beat)
-    else:
-        stats["extracted"] = 0
+    # ---- step 4: hand the Active stores with no email to the queue ------- #
+    # Queueing, not crawling. See the note at the top of this file: this is the
+    # step that used to take days, and it now takes a few milliseconds.
+    stats["extracted"] = 0
+    stats["queued_for_extraction"] = 0
+    if stats["no_email_kept"]:
+        if opts.get("extract_emails"):
+            # Opt-in only (--extract), for when you deliberately want the crawl
+            # to happen inside this run.
+            beat(f"crawling {stats['no_email_kept']} sites for emails")
+            log(f"{_now()}  [4/4] crawling {stats['no_email_kept']} sites with "
+                f"no email (--extract)")
+            stats["extracted"] = _extract_missing(run_dir, noemail_dir, opts, log,
+                                                  should_stop, beat)
+        elif opts.get("queue_extraction", True):
+            log(f"{_now()}  [4/4] queueing {stats['no_email_kept']} sites with "
+                f"no email for the extractor")
+            stats["queued_for_extraction"] = _queue_extraction(
+                run_dir, noemail_dir, input_path, stats["no_email_kept"], log)
 
     stats["seconds"] = round(time.time() - t0, 1)
     _write_campaign_summary(run_dir, input_path, stats)
     return stats
+
+
+def _queue_extraction(run_dir, noemail_dir, input_path, sites, log):
+    """Put this campaign's no-email stores on the extraction queue.
+
+    Nothing is crawled here — that is the entire point. Returns the number of
+    sites handed over (0 if there was nothing, or the queue could not be
+    written, which must never take the pipeline down with it).
+    """
+    try:
+        entry = extract_queue.enqueue(
+            run_dir, input_dir=noemail_dir, sites=sites,
+            source=input_path, log=log)
+    except Exception as e:
+        log(f"        could not queue for extraction: {type(e).__name__}: {e}")
+        log(f"        (the files are still in {layout.DIR_NO_EMAIL} — queue them "
+            f"later with:  python extract_queue.py add \"{run_dir}\")")
+        return 0
+    if entry is None:
+        return 0
+    return sites
 
 
 def _extract_missing(run_dir, noemail_dir, opts, log, should_stop, beat=None):
@@ -425,7 +477,11 @@ def _extract_missing(run_dir, noemail_dir, opts, log, should_stop, beat=None):
 
     try:
         summary = extract_core.run_extraction_files(
-            files, out_dir, workers=opts.get("workers", DEFAULT_WORKERS),
+            files, out_dir,
+            # NOT the pipeline's worker count. The website check asks one cheap
+            # question per domain; a crawl downloads real pages, and twenty of
+            # those at once from one IP is what earned us "Too Many Requests".
+            workers=opts.get("extract_workers", extract_core.DEFAULT_WORKERS),
             pages=opts.get("pages", 3), only_missing=True, prefilter=True,
             reject_roles=(email_verifier.load_reject_roles()
                           if opts.get("reject_roles", True) else None),
@@ -459,6 +515,7 @@ def _write_campaign_summary(run_dir, input_path, stats):
         ("ready_inactive", "READY for Reoon (inactive)"),
         ("filtered", "Filtered out (credits saved)"),
         ("no_email_kept", "Active stores with no email"),
+        ("queued_for_extraction", "Queued for email extraction"),
         ("extracted", "Emails found by crawling"),
         ("seconds", "Seconds taken"),
     ]
@@ -616,8 +673,19 @@ def run_folder(folder, output_root=None, opts=None, log=None):
                       (e.get("stats") or {}).get("ready_inactive", 0)
                       for e in entries)
     total_extra = sum((e.get("stats") or {}).get("extracted", 0) for e in entries)
+    total_queued = sum((e.get("stats") or {}).get("queued_for_extraction", 0)
+                       for e in entries)
     log(f"  ready for Reoon : {total_ready:,} (+{total_extra:,} found by crawling)")
     log(f"  output          : {output_root}")
+    if total_queued:
+        log("")
+        log(f"  {total_queued:,} store(s) with no email are queued for the "
+            f"extractor — it is a")
+        log(f"  separate process, so nothing here waited for it:")
+        log(f"     python extract_queue.py list             what is waiting")
+        log(f"     python extract_queue.py run --detach     start crawling")
+        if not extract_queue.is_running():
+            log(f"  (the queue runner is NOT going at the moment)")
     log("=" * 70)
     return state
 
@@ -700,8 +768,20 @@ def main() -> int:
     p.add_argument("--noemail-per-file", type=int, default=25000)
     p.add_argument("--recheck-days", type=float, default=0,
                    help="Re-check cached domains older than N days (0 = never).")
+    # Crawling is no longer part of a run: the no-email stores go on the
+    # extraction queue instead, and extract_queue.py works through it in its
+    # own process. --extract puts the old inline behaviour back for one run.
+    p.add_argument("--extract", dest="extract_emails", action="store_true",
+                   help="Crawl the no-email stores DURING this run, the old "
+                        "way. Slow, and it is what got the IP rate-limited — "
+                        "normally you want the queue instead.")
     p.add_argument("--no-extract", dest="extract_emails", action="store_false",
-                   help="Do NOT crawl the Active stores that have no email.")
+                   help="(the default now — kept so old commands still work)")
+    p.set_defaults(extract_emails=False)
+    p.add_argument("--no-queue", dest="queue_extraction", action="store_false",
+                   help="Do not even queue the no-email stores. They are still "
+                        "written to 04_Stores_Without_Email; queue them later "
+                        "with:  extract_queue.py add <campaign>")
     # Unlike the wizard, the no-email rows are processed by DEFAULT here: the
     # point of an unattended run is to end up with addresses, and a store with
     # no email is exactly the one the crawler can rescue. Skipping them would
@@ -818,6 +898,7 @@ def main() -> int:
             "noemail_per_file": args.noemail_per_file,
             "recheck_days": args.recheck_days,
             "extract_emails": args.extract_emails,
+            "queue_extraction": args.queue_extraction,
             "include_no_email": args.include_no_email,
             # ^ default True — see the argument's help
             "no_cache": args.no_cache, "dedupe": args.dedupe,
@@ -831,7 +912,8 @@ def main() -> int:
                                             "--workers", str(args.workers),
                                             "--pages", str(args.pages),
                                             "--rest-minutes", str(args.rest_minutes)]
-                 + ([] if args.extract_emails else ["--no-extract"]))
+                 + (["--extract"] if args.extract_emails else [])
+                 + ([] if args.queue_extraction else ["--no-queue"]))
     run_folder(args.folder, output_root, opts)
     return 0
 

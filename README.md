@@ -14,6 +14,7 @@ Each tool opens in its own window; work top to bottom.
 | **A. Unattended** | `auto_pipeline_gui.py` | **Pick a folder and walk away.** Every CSV inside goes through the whole pipeline by itself. No further clicks, resumes after a restart. |
 | **1. Verify** | `verifier_gui.py` | Clean the input CSV, check which sites are live, pre-filter emails (syntax / disposable / duplicates) so only good rows go to the paid tool (Reoon). |
 | **+ Find emails** | `email_extractor_gui.py` | *Optional.* Crawl the sites of rows that had no email and fill in any address found. |
+| **+ Extraction queue** | `extract_queue.py` | The same crawl, run **separately** from everything else. Unattended runs drop their no-email stores here; this drains the queue in its own process, at its own pace. |
 | **2. AI enrichment** | `ai_enrich_gui.py` | Add `ai_*` personalization columns (subject lines, opening line, industry, platform, suggested services…) to your final Reoon data — **CSV or Google Sheet**. |
 | **+ Split by category** | `split_by_category_gui.py` | Turn processed leads into one file per industry / category. |
 
@@ -27,10 +28,24 @@ entire pipeline, one file after another, with nothing to click:
 1. **clean** — expand emails, dedupe, drop government / military / education / research
 2. **check** — which websites are alive (one call per unique domain, cache-aware)
 3. **sort** — offline email pre-filter → `02_` / `03_` / `04_`
-4. **crawl** — the Active stores that had *no* email, so they end up with one
+4. **queue** — hand the Active stores that had *no* email to the extraction
+   queue, and move straight on to the next file
 
 Each input file gets its own campaign folder under the output root — the same
 layout the wizard produces, just made for you.
+
+> **Crawling is no longer part of a run.** It used to be: step 4 crawled every
+> no-email store before the next file was touched. Steps 1–3 are cheap — mostly
+> cached lookups — while a crawl downloads real pages from tens of thousands of
+> real sites. Bolted together, a folder that should take an hour took **two or
+> three days**, with the Reoon-ready files finished on day one and stuck behind
+> the crawl. And a crawl being told *"429 Too Many Requests"* needs to back off
+> for a while, which inside the pipeline meant stopping everything.
+>
+> Step 4 now takes milliseconds. See
+> [The extraction queue](#the-extraction-queue) — same output folder, same file
+> names, just no longer in the way. `--extract` puts the old inline crawl back
+> for one run if you ever want it.
 
 **It is built to be left alone.**
 
@@ -45,8 +60,9 @@ layout the wizard produces, just made for you.
   exits cleanly; pressing Start again picks up from there.
 
 Unlike the wizard, rows **without** an email are processed too — they're exactly
-the ones step 4 can rescue, and the point of an unattended run is to end up with
-addresses. (`--skip-no-email` to park them instead.)
+the ones the extractor can rescue, and the point of an unattended run is to end
+up with addresses. (`--skip-no-email` to park them instead; `--no-queue` to keep
+them in `04_` without queueing them.)
 
 Duplicate addresses are removed **across the whole folder**, not just within one
 file — the same address in two files is still one Reoon credit.
@@ -229,6 +245,89 @@ python domain_cache.py --forget Dead    # re-check everything marked inactive
 
 ---
 
+## The extraction queue
+
+Crawling is separate from everything else now, and it has its own worker.
+
+An unattended run finishes its three fast steps and **queues** each campaign's
+`04_Stores_Without_Email/` folder. Nothing crawls during the run. Later — when
+you choose, at whatever pace you choose — the queue runner works through it and
+writes what it finds into the campaign's own `02_Active_Ready_For_Reoon/`, next
+to the verifier's files, exactly as before. **Nothing downstream changes; only
+the timing does.**
+
+```powershell
+python extract_queue.py list              # what is waiting, and how much
+python extract_queue.py run --detach      # start crawling, in the background
+python extract_queue.py status            # is it going, and how far
+python extract_queue.py watch             # the same, refreshing
+python extract_queue.py stop              # finish the file in flight, then exit
+python extract_queue.py add "D:\campaign"  # queue a campaign by hand
+python extract_queue.py add -r "D:\out"    # ...every campaign under a folder
+python extract_queue.py --install-autostart   # drain the queue at every logon
+```
+
+`add -r` is how campaigns produced **before** the queue existed get crawled:
+point it at the output root of a finished run and everything still without an
+address goes on at once. Campaigns already extracted are skipped, so it is safe
+to run over a whole drive.
+
+**One exception, and it matters:** a campaign extracted *while the IP was being
+rate-limited* has an output that only looks finished. Those runs recorded a
+blocked site as a site with no address and ticked it off, so the sites are lost
+inside the file. `add --redo` (works with `-r`) crawls such a campaign again
+from scratch and replaces its extraction output:
+
+```powershell
+python extract_queue.py add -r --redo "D:\out"
+```
+
+One runner at a time, one campaign at a time — deliberately. The politeness
+limits below are per-process, so a second runner would double the request rate
+they exist to hold down.
+
+### Not getting blocked
+
+This is what "Too Many Requests" was about. Twenty workers, no pause between
+requests, and a list where thousands of rows sit on **one platform** (Wix,
+Square Online, Squarespace) — every store a different domain, all of them
+behind the same edge. To that edge it is one client hammering it from one IP,
+so it starts answering **429** and the run spends its time crawling block pages.
+
+Three brakes now sit under every request (`crawler/throttle.py`):
+
+- **Per host** — never two requests to the same hostname closer than a second
+  apart; a host that answers 429 gets an exponential cooldown of its own, and
+  its `Retry-After` is honoured.
+- **Per platform** — the important one. The platform is recognised from the
+  response headers (`x-wix-*`, `server: Pepyaka`, `Weebly`, `Squarespace`…),
+  so when enough of them push back, **every** site on that platform is paused
+  at once and the queue carries on with the rows that aren't affected. Generic
+  servers (nginx, Apache, Cloudflare) are never treated as a platform — one 429
+  must not pause half the internet.
+- **Global** — 429s arriving from everywhere means the IP itself is throttled.
+  Everything pauses briefly.
+
+**A rate-limited site is never recorded as a site with no email.** It was never
+read, so it is not written to the output and not checkpointed — it is crawled
+again in a retry round, and anything still blocked at the end leaves the file
+*unfinished* so the next pass picks up exactly those sites and nothing else.
+A campaign in that state goes back on the queue with a cooldown.
+
+Defaults are gentler than the old inline step: **6 workers, not 20**, one
+request per host per second, 8 requests/second overall. Raise or lower them per
+run:
+
+```powershell
+python extract_queue.py run --workers 4 --host-interval 2 --max-rps 4
+```
+
+Every knob also lives in `email-extractor-final-main/config.py` (the
+`THROTTLE_*` block) and can be overridden by an environment variable of the same
+name, e.g. `set THROTTLE_MAX_RPS=4`.
+
+---
+
 ## The Email Extractor (optional step)
 
 Crawls the sites in `04_Stores_Without_Email/` and fills in any address it finds.
@@ -281,6 +380,10 @@ python email_extract_worker.py --resume-unfinished   # restart all of it
 python email_extract_worker.py --install-autostart   # do that at every logon
 python email_extract_worker.py --remove-autostart
 ```
+
+A folder that ends **rate-limited** is in the same boat: it keeps its
+checkpoints on purpose, and running it again crawls only the sites that never
+answered. Queued campaigns handle that by themselves.
 
 ---
 
@@ -356,7 +459,14 @@ python ai_enrich_sheet.py --sheet-url "<url>" -c creds.json
   and its two adapters (swap the model/provider in one place).
 - `verifier_gui.py`, `email_extractor_gui.py` — Step 1 and the email extractor.
 - `auto_pipeline.py` / `auto_pipeline_gui.py` — unattended folder runs
-  (resume, pacing, restart-proofing).
+  (resume, pacing, restart-proofing). Steps 1-3 only; step 4 queues.
+- `extract_queue.py` — the extraction queue and its runner. This is where
+  crawling happens now, in its own process.
+- `email_extract_core.py` — the crawl itself, shared by the queue, the worker
+  and the GUI. Owns the rate-limit deferral and retry rounds.
+- `email-extractor-final-main/crawler/throttle.py` — the politeness brakes:
+  per host, per hosting platform, and per IP. Settings in that project's
+  `config.py` (`THROTTLE_*`), overridable by environment variables.
 - `pipeline_steps.py` — the three steps with no GUI attached. The wizard and the
   unattended runner both call these, so they cannot drift apart.
 - `autostart.py` — the Startup-folder shortcut that resumes work at logon.

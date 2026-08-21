@@ -97,6 +97,10 @@ class WebsiteTask:
 
     homepage_blocked: bool = False
 
+    # 429/503 on the homepage. Different from blocked: it means come back
+    # later, not "this site has no email".
+    homepage_rate_limited: bool = False
+
     # =====================================================
     # QUEUE METHODS
     # =====================================================
@@ -268,6 +272,7 @@ class WebsiteTask:
             "final_url": self.final_url,
             "homepage_status_code": self.homepage_status_code,
             "homepage_blocked": self.homepage_blocked,
+            "homepage_rate_limited": self.homepage_rate_limited,
             "elapsed_time": self.elapsed_time,
             "contact_forms": self.contact_forms,
             "pdf_links": list(self.pdf_links)

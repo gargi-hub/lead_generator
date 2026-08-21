@@ -422,15 +422,24 @@ class ExtractorApp(tk.Tk):
                   self.btn_folder_fg, self.btn_folder_bg):
             b.configure(state="normal")
         st = summary.get("state")
-        word = "stopped" if st == "stopped" else "complete"
+        limited = summary.get("files_rate_limited", 0)
+        word = {"stopped": "stopped",
+                "rate_limited": "paused by a rate limit"}.get(st, "complete")
+        # Saying "complete" when sites are still blocked is how they get
+        # forgotten — the files are unfinished and will be continued.
+        extra = (f"\n{limited} file(s) still hold sites that answered "
+                 f"'too many requests'.\nRun the folder again later and only "
+                 f"those sites are crawled." if limited else "")
         self.set_status(f"Folder {word} — {summary.get('files_done',0)} extracted, "
                         f"{summary.get('files_skipped',0)} skipped, "
-                        f"{summary.get('files_errored',0)} error(s).")
+                        f"{summary.get('files_errored',0)} error(s)"
+                        + (f", {limited} rate-limited." if limited else "."))
         if messagebox.askyesno("Folder done", f"Folder extraction {word}.\n\n"
                                f"Files total  : {summary.get('files_total',0)}\n"
                                f"Extracted    : {summary.get('files_done',0)}\n"
                                f"Already done : {summary.get('files_skipped',0)}\n"
-                               f"Errors       : {summary.get('files_errored',0)}\n\n"
+                               f"Errors       : {summary.get('files_errored',0)}\n"
+                               f"{extra}\n\n"
                                "Open the output folder?"):
             os.startfile(out_dir)
 

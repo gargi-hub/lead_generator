@@ -84,15 +84,25 @@ def _ensure_worker(max_pages: int):
         return _worker
 
 
-def set_options(*, google_fallback=None):
-    """Toggle the engine's fallback behaviour at runtime (before crawling).
+# Crawl statuses that mean "come back later", not "this site has no email".
+# A site that ends on one of these must NOT be checkpointed as done.
+RATE_LIMITED_STATUS = "RATE_LIMITED"
+
+
+def set_options(*, google_fallback=None, host_interval=None, max_rps=None,
+                max_wait=None, throttle=None):
+    """Toggle the engine's behaviour at runtime (before crawling).
 
     Safe to call repeatedly; only the arguments you pass are changed. Reads the
     same `config` module the crawler uses, so the flag takes effect on the next
     site processed.
 
-    Google search is the only fallback left — the role-email fallback (info@,
-    sales@, contact@ … invented for every empty site) has been removed.
+    google_fallback — Google search is the only fallback left; the role-email
+        fallback (info@, sales@, contact@ … invented for every empty site) has
+        been removed.
+    host_interval / max_rps / max_wait / throttle — the politeness brakes, see
+        crawler/throttle.py. These are how the extractor runs gentler than the
+        old 20-workers-flat-out crawl that got the IP rate-limited.
     """
     if EMAIL_EXTRACTOR_DIR not in sys.path:
         sys.path.insert(0, EMAIL_EXTRACTOR_DIR)
@@ -102,6 +112,59 @@ def set_options(*, google_fallback=None):
         return
     if google_fallback is not None:
         config.GOOGLE_FALLBACK = bool(google_fallback)
+
+    th = _throttle()
+    if th is not None:
+        th.configure(ENABLED=None if throttle is None else bool(throttle),
+                     HOST_MIN_INTERVAL=host_interval, MAX_RPS=max_rps,
+                     MAX_WAIT=max_wait)
+
+
+def _throttle():
+    """The engine's throttle module, or None if the engine is not installed."""
+    if not available():
+        return None
+    if EMAIL_EXTRACTOR_DIR not in sys.path:
+        sys.path.insert(0, EMAIL_EXTRACTOR_DIR)
+    try:
+        from crawler import throttle
+        return throttle
+    except Exception:
+        return None
+
+
+def set_throttle_hooks(*, stop_check=None, logger=None):
+    """Let the caller stop a cooldown early, and see the pause notices.
+
+    Without the logger a platform-wide pause is invisible — the run just looks
+    slow. With it, the extraction log says "rate limited by wix — pausing every
+    wix site for 5 min", which is the one thing worth knowing.
+    """
+    th = _throttle()
+    if th is None:
+        return
+    if stop_check is not None:
+        th.set_stop_check(stop_check)
+    if logger is not None:
+        th.set_logger(logger)
+
+
+def throttle_snapshot() -> dict:
+    """Counters and current pauses, for logs and status files. {} if absent."""
+    th = _throttle()
+    return th.snapshot() if th is not None else {}
+
+
+def throttle_reset():
+    """Forget every strike and cooldown — used between separate runs."""
+    th = _throttle()
+    if th is not None:
+        th.reset()
+
+
+def is_rate_limited(status) -> bool:
+    """True when scrape_one's status means 'too many requests, retry later'."""
+    return str(status or "").upper().startswith(RATE_LIMITED_STATUS)
 
 
 def normalize_url(url) -> str | None:
@@ -162,8 +225,13 @@ def scrape_one(url, max_pages: int = 3):
     2 contact pages). The crawl returns as soon as an address is found.
 
     Returns (status, [emails]) where status is the crawler's task status
-    (EMAIL_FOUND / NO_EMAIL_FOUND / CONTACT_FORM_ONLY / DEAD_SITE / ...), or an
-    error marker. Emails are returned BEST-FIRST (see _rank_emails); [] if none.
+    (EMAIL_FOUND / NO_EMAIL_FOUND / CONTACT_FORM_ONLY / DEAD_SITE /
+    RATE_LIMITED / ...), or an error marker. Emails are returned BEST-FIRST
+    (see _rank_emails); [] if none.
+
+    RATE_LIMITED is the one status a caller must not treat as an answer: the
+    site was never really read, so it belongs in a retry round rather than in
+    the output as a store with no address.
     """
     norm = normalize_url(url)
     if not norm:

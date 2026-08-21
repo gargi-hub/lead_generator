@@ -8,7 +8,19 @@ from urllib3.util.retry import Retry
 from urllib.parse import urlparse, urlunparse
 
 from config import CONNECT_TIMEOUT, HEADERS, REQUEST_TIMEOUT
+from crawler import throttle
 from engine.page import Page
+
+
+class RateLimitDeferred(Exception):
+    """Raised in place of a request that the throttle refused to let out.
+
+    Not an error: the host (or its whole platform) is in a cooldown longer than
+    THROTTLE_MAX_WAIT, so the site is handed back untouched to be retried in a
+    later round instead of a worker thread sitting on it. See throttle.py."""
+
+    def __str__(self):
+        return "rate limited - deferred to a later retry round"
 
 # Disable SSL verification warnings to keep output clean
 urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
@@ -84,6 +96,8 @@ class Downloader:
             response, last_error = self._request(candidate_url, verify=True)
             if response is not None:
                 break
+            if isinstance(last_error, RateLimitDeferred):
+                break          # nothing to gain from another shape of the URL
 
             fallback_url = _get_opposite_protocol_url(candidate_url)
             if fallback_url and fallback_url not in tried:
@@ -93,8 +107,11 @@ class Downloader:
                 if response is not None:
                     break
         
-        # If still no response, try Cloudflare scraper as last resort
-        if response is None and use_cf_bypass:
+        # If still no response, try Cloudflare scraper as last resort. A
+        # deferral is not a failure to work around - cloudscraper would just be
+        # one more request at exactly the moment we were asked to slow down.
+        deferred = isinstance(last_error, RateLimitDeferred)
+        if response is None and use_cf_bypass and not deferred:
             print(f"[DOWNLOADER] Attempting Cloudflare bypass for {url}...")
             response, last_error = self._request_with_cf_scraper(url)
 
@@ -105,11 +122,12 @@ class Downloader:
         elapsed = round(time.perf_counter() - start, 3)
 
         if response is None:
-            print(f"[DOWNLOAD ERROR] Failed to fetch {url}: {last_error}")
-            return Page(
+            if not deferred:
+                print(f"[DOWNLOAD ERROR] Failed to fetch {url}: {last_error}")
+            page = Page(
                 url=url,
                 final_url=url,
-                status_code=0,
+                status_code=429 if deferred else 0,
                 html="",
                 headers={},
                 response_time=elapsed,
@@ -117,6 +135,9 @@ class Downloader:
                 success=False,
                 error=str(last_error)
             )
+            page.rate_limited = deferred
+            page.deferred = deferred
+            return page
 
         try:
             content_type = response.headers.get("Content-Type", "").lower()
@@ -160,6 +181,12 @@ class Downloader:
             pass
 
     def _request(self, url, verify):
+        # Politeness first: this blocks until the host, its platform and the run
+        # as a whole are allowed another request. False means the cooldown in
+        # force is too long to sit through - hand the site back for a retry
+        # round instead of holding the thread. See crawler/throttle.py.
+        if not throttle.wait(url):
+            return None, RateLimitDeferred()
         try:
             # Rotate user agent to avoid detection
             headers = HEADERS.copy()
@@ -172,6 +199,7 @@ class Downloader:
                 verify=verify,
                 headers=headers
             )
+            throttle.note(url, response.status_code, response.headers)
             return response, None
         except requests.exceptions.SSLError as e:
             if verify:
@@ -183,6 +211,8 @@ class Downloader:
     
     def _request_with_cf_scraper(self, url):
         """Try to bypass Cloudflare using cloudscraper"""
+        if not throttle.wait(url):
+            return None, RateLimitDeferred()
         try:
             headers = HEADERS.copy()
             headers["User-Agent"] = random.choice([HEADERS["User-Agent"]] + ADDITIONAL_USER_AGENTS)
@@ -193,6 +223,7 @@ class Downloader:
                 allow_redirects=True,
                 headers=headers
             )
+            throttle.note(url, response.status_code, response.headers)
             return response, None
         except Exception as e:
             return None, str(e)

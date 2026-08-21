@@ -42,7 +42,9 @@ class AutoApp(tk.Tk):
         self.outdir = tk.StringVar()
         self.workers = tk.IntVar(value=auto.DEFAULT_WORKERS)
         self.rest_minutes = tk.DoubleVar(value=auto.DEFAULT_REST_MINUTES)
-        self.extract = tk.BooleanVar(value=True)
+        # Queue the no-email stores for the separate extractor. Crawling is
+        # NOT part of a run any more — see auto_pipeline.py's header for why.
+        self.queue_extraction = tk.BooleanVar(value=True)
         self.autostart_on = tk.BooleanVar(
             value=autostart.enabled(auto.AUTOSTART_TASK))
         self.status_text = tk.StringVar(value="Pick a folder to begin.")
@@ -99,16 +101,21 @@ class AutoApp(tk.Tk):
                            "(0 = none)", foreground=MUTED).grid(
             row=1, column=2, sticky="w")
 
-        ttk.Checkbutton(og, text="Also crawl the Active stores that have no "
-                                 "email, and add what it finds to "
-                                 "02_Active_Ready_For_Reoon",
-                        variable=self.extract).grid(row=2, column=0, columnspan=3,
-                                                    sticky="w", pady=(8, 2))
+        ttk.Checkbutton(og, text="Hand the Active stores that have no email to "
+                                 "the email extractor (it crawls them "
+                                 "separately, so this run does not wait)",
+                        variable=self.queue_extraction).grid(
+            row=2, column=0, columnspan=3, sticky="w", pady=(8, 2))
+        ttk.Label(og, text="Their addresses still land in "
+                           "02_Active_Ready_For_Reoon — just later. "
+                           "Start the extractor with:  extract_queue.py run",
+                  foreground=MUTED).grid(row=3, column=0, columnspan=3,
+                                         sticky="w", padx=(22, 0))
         ttk.Checkbutton(og, text="Carry on automatically after a Windows "
                                  "restart (resumes at logon)",
                         variable=self.autostart_on,
                         command=self._toggle_autostart).grid(
-            row=3, column=0, columnspan=3, sticky="w", pady=2)
+            row=4, column=0, columnspan=3, sticky="w", pady=2)
 
         b = ttk.Frame(self)
         b.pack(fill="x", padx=16, pady=8)
@@ -143,7 +150,7 @@ class AutoApp(tk.Tk):
         cols = ("file", "state", "ready", "found", "took")
         self.tree = ttk.Treeview(s, columns=cols, show="headings", height=12)
         for c, w, txt in (("file", 340, "File"), ("state", 90, "State"),
-                          ("ready", 90, "Ready"), ("found", 90, "Crawled"),
+                          ("ready", 90, "Ready"), ("found", 90, "Queued"),
                           ("took", 90, "Seconds")):
             self.tree.heading(c, text=txt)
             self.tree.column(c, width=w, anchor="w")
@@ -211,8 +218,8 @@ class AutoApp(tk.Tk):
                "--outdir", root,
                "--workers", str(max(1, self.workers.get())),
                "--rest-minutes", str(max(0.0, self.rest_minutes.get()))]
-        if not self.extract.get():
-            cmd.append("--no-extract")
+        if not self.queue_extraction.get():
+            cmd.append("--no-queue")
         flags = 0x00000008 | 0x00000200 if os.name == "nt" else 0
         try:
             subprocess.Popen(cmd, cwd=_THIS_DIR, close_fds=True,
@@ -308,7 +315,12 @@ class AutoApp(tk.Tk):
                     "", "end",
                     values=(os.path.basename(entry.get("input", "")),
                             entry.get("state", ""), ready,
-                            st.get("extracted", ""), st.get("seconds", "")))
+                            # "Queued" is the normal case now; a run started
+                            # with --extract crawled inline and reports that
+                            # instead.
+                            st.get("extracted") or
+                            st.get("queued_for_extraction", ""),
+                            st.get("seconds", "")))
             total = state.get("files_total") or 1
             self.progress.configure(maximum=total, value=state.get("files_done", 0))
             run_state = state.get("state", "")
