@@ -479,3 +479,4 @@ python ai_enrich_sheet.py --sheet-url "<url>" -c creds.json
 - `domain_cache.py` — the "already verified" domain store (`--stats`, `--forget`,
   `--prune`, `--clear`).
 - `.env` — your OpenAI key (git-ignored). `.env.example` is the template.
+"# lead_generator" 
